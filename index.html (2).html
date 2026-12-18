@@ -1,0 +1,158 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<title>Rastreador de zancudo</title>
+<meta name="claude:search" content="Aplicación que abre la cámara del dispositivo y detecta el movimiento de un zancudo o mosquito para seguirlo con un círculo y una estela en pantalla. Tiene controles de sensibilidad y tamaño. Parecida a un detector de movimiento o cámara de seguimiento.">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<style>
+:root{--bg:#f4f6f8;--fg:#14202b;--card:#fff;--ac:#0a7d5a;box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--bg:#0e1419;--fg:#e8eef3;--card:#18212a;--ac:#3ddc97}}
+:root[data-theme="dark"]{--bg:#0e1419;--fg:#e8eef3;--card:#18212a;--ac:#3ddc97}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background-color:var(--bg)}
+main{max-width:720px;margin:0 auto;padding:14px}
+h1{font-size:1.2rem;margin:4px 0 10px}
+.stage{position:relative;width:100%;background:#000;border-radius:12px;overflow:hidden;aspect-ratio:4/3;max-height:70vh;margin:0 auto}
+video,canvas{position:absolute;inset:0;width:100%;height:100%}
+.msg{position:absolute;left:0;right:0;top:0;padding:8px 12px;color:#fff;background:rgba(0,0,0,.55);font-size:.9rem}
+.card{background:var(--card);border-radius:12px;padding:12px;margin-top:12px}
+.row{display:flex;gap:10px;flex-wrap:wrap}
+button{flex:1;min-width:120px;padding:12px;border:0;border-radius:10px;background:var(--ac);color:#04140d;font-weight:700;font-size:1rem;cursor:pointer}
+button.s{background:transparent;color:var(--fg);border:1px solid var(--ac)}
+label{display:block;font-size:.85rem;margin:8px 0 2px}
+input[type=range]{width:100%}
+p.t{font-size:.85rem;opacity:.8;margin:6px 0 0}
+</style>
+</head>
+<body>
+<main>
+<h1>🦟 Rastreador de zancudo</h1>
+<div class="stage" id="stage">
+<video id="v" playsinline muted autoplay></video>
+<canvas id="c"></canvas>
+<div class="msg" id="msg">Pulsa «Iniciar cámara»</div>
+</div>
+<div class="card">
+<div class="row">
+<button id="go">Iniciar cámara</button>
+<button class="s" id="flip">Cambiar cámara</button>
+</div>
+<label>Modo de búsqueda</label>
+<select id="mode" style="width:100%;padding:10px;border-radius:10px;font-size:1rem"><option value="motion">Movimiento (compensa cámara en movimiento)</option><option value="dark">Punto oscuro (cámara en movimiento, fondo claro)</option></select>
+<label>Sensibilidad: <b id="o1">25</b></label>
+<input type="range" id="sens" min="8" max="60" value="25">
+<label>Tamaño mínimo del objeto: <b id="o2">2</b> px</label>
+<input type="range" id="minA" min="1" max="30" value="2">
+<p class="t">Mueve el celular despacio, con buena luz. Modo Movimiento: resta el movimiento de la cámara y marca lo que se mueve por su cuenta. Modo Punto oscuro: marca manchas pequeñas y oscuras sobre fondo claro (pared, techo). Prueba ambos y ajusta la sensibilidad.</p>
+</div>
+</main>
+<script>
+const v=document.getElementById('v'),c=document.getElementById('c'),ctx=c.getContext('2d'),msg=document.getElementById('msg'),stage=document.getElementById('stage');
+const sens=document.getElementById('sens'),minA=document.getElementById('minA');
+sens.oninput=()=>o1.textContent=sens.value;minA.oninput=()=>o2.textContent=minA.value;
+const W=160,off=document.createElement('canvas'),octx=off.getContext('2d',{willReadFrequently:true});
+let H=120,prev=null,stream=null,facing='environment',track=null,lost=0,trail=[],running=false;
+
+async function start(){
+ try{
+  if(stream)stream.getTracks().forEach(t=>t.stop());
+  stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:facing,width:{ideal:1280},height:{ideal:720}},audio:false});
+  v.srcObject=stream;await v.play();
+  await new Promise(r=>v.videoWidth?r():v.onloadedmetadata=r);
+  const vw=v.videoWidth,vh=v.videoHeight;
+  stage.style.aspectRatio=vw+'/'+vh;
+  H=Math.round(W*vh/vw);off.width=W;off.height=H;
+  c.width=vw;c.height=vh;prev=null;track=null;trail=[];
+  msg.textContent='Buscando movimiento…';
+  if(!running){running=true;loop();}
+ }catch(e){
+  const n=(e&&e.name)||'';
+  let why='Causa: '+(n||'desconocida')+'.';
+  if(!window.isSecureContext||!navigator.mediaDevices)why='La página debe abrirse por https en Chrome o Safari (no desde otra app ni como archivo local).';
+  else if(n==='NotAllowedError')why='Permiso de cámara denegado o bloqueado: actívalo en el candado de la barra de direcciones, o ábrela directo en Chrome/Safari (no dentro de otra app).';
+  else if(n==='NotFoundError')why='No se encontró cámara en este dispositivo.';
+  else if(n==='NotReadableError')why='Otra app está usando la cámara: ciérrala e intenta de nuevo.';
+  msg.textContent='No se pudo abrir la cámara. '+why;
+ }
+}
+go.onclick=start;
+flip.onclick=()=>{facing=facing==='environment'?'user':'environment';start();};
+
+function loop(){
+ requestAnimationFrame(loop);
+ if(!stream||v.readyState<2)return;
+ octx.drawImage(v,0,0,W,H);
+ const d=octx.getImageData(0,0,W,H).data,n=W*H,g=new Uint8Array(n);
+ for(let i=0,j=0;i<n;i++,j+=4)g[i]=(d[j]*77+d[j+1]*150+d[j+2]*29)>>8;
+ if(!prev){prev=g;return;}
+ const th=+sens.value,mask=new Uint8Array(n);let cnt=0;
+ if(mode.value==='dark'){
+  const I=new Int32Array((W+1)*(H+1));
+  for(let y=0;y<H;y++){let r=0;for(let x=0;x<W;x++){r+=g[y*W+x];I[(y+1)*(W+1)+x+1]=I[y*(W+1)+x+1]+r;}}
+  const R=6;
+  for(let y=0;y<H;y++)for(let x=0;x<W;x++){
+   const x0=Math.max(0,x-R),x1=Math.min(W,x+R+1),y0=Math.max(0,y-R),y1=Math.min(H,y+R+1);
+   const s=I[y1*(W+1)+x1]-I[y0*(W+1)+x1]-I[y1*(W+1)+x0]+I[y0*(W+1)+x0];
+   if((s/((x1-x0)*(y1-y0))-g[y*W+x])>th){mask[y*W+x]=1;cnt++;}
+  }
+ }else{
+  const R=6;let sx=0,sy=0,bs=1e12;
+  for(let dy=-R;dy<=R;dy++)for(let dx=-R;dx<=R;dx++){
+   let s=0;
+   for(let y=R;y<H-R;y+=4)for(let x=R;x<W-R;x+=4)s+=Math.abs(g[y*W+x]-prev[(y+dy)*W+x+dx]);
+   if(s<bs){bs=s;sx=dx;sy=dy;}
+  }
+  for(let y=R;y<H-R;y++)for(let x=R;x<W-R;x++){
+   if(Math.abs(g[y*W+x]-prev[(y+sy)*W+x+sx])>th){mask[y*W+x]=1;cnt++;}
+  }
+ }
+ prev=g;
+ ctx.clearRect(0,0,c.width,c.height);
+ if(cnt>n*0.25){msg.textContent='Movimiento muy brusco: mþvela más despacio';trail=[];draw();return;}
+ // componentes conectados
+ const seen=new Uint8Array(n),blobs=[],min=+minA.value,max=n*0.02;
+ for(let s=0;s<n;s++){
+  if(!mask[s]||seen[s])continue;
+  const st=[s];seen[s]=1;let a=0,sx=0,sy=0;
+  while(st.length){
+   const p=st.pop(),x=p%W,y=(p/W)|0;a++;sx+=x;sy+=y;
+   for(let dy=-1;dy<=1;dy++)for(let dx=-1;dx<=1;dx++){
+    const nx=x+dx,ny=y+dy;if(nx<0||ny<0||nx>=W||ny>=H)continue;
+    const q=ny*W+nx;if(mask[q]&&!seen[q]){seen[q]=1;st.push(q);}
+   }
+  }
+  if(a>=min&&a<=max)blobs.push({x:sx/a/W,y:sy/a/H,a});
+ }
+ let pick=null;
+ if(blobs.length){
+  if(track){
+   let best=1e9;
+   for(const b of blobs){const dd=Math.hypot(b.x-track.x,b.y-track.y);if(dd<best){best=dd;pick=b;}}
+   if(best>0.25)pick=null;
+  }
+  if(!pick)pick=blobs.reduce((m,b)=>b.a>m.a?b:m,blobs[0]);
+ }
+ if(pick){track={x:pick.x,y:pick.y};lost=0;trail.push({x:pick.x,y:pick.y});if(trail.length>40)trail.shift();msg.textContent='🎯 Zancudo detectado';}
+ else{lost++;if(lost>20){track=null;trail=[];msg.textContent='Buscando movimiento…';}else msg.textContent='Perdido… buscando';}
+ draw();
+}
+function draw(){
+ const w=c.width,h=c.height,s=Math.max(w,h)/640;
+ ctx.lineWidth=2*s;
+ if(trail.length>1){
+  ctx.strokeStyle='rgba(255,230,0,.9)';ctx.beginPath();
+  trail.forEach((p,i)=>i?ctx.lineTo(p.x*w,p.y*h):ctx.moveTo(p.x*w,p.y*h));ctx.stroke();
+ }
+ if(track&&lost<=20){
+  const x=track.x*w,y=track.y*h,r=(lost?34:28)*s;
+  ctx.strokeStyle=lost?'#ffb300':'#ff2d2d';ctx.lineWidth=3*s;
+  ctx.beginPath();ctx.arc(x,y,r,0,7);ctx.stroke();
+  ctx.beginPath();
+  ctx.moveTo(x-r-12*s,y);ctx.lineTo(x-r+6*s,y);ctx.moveTo(x+r-6*s,y);ctx.lineTo(x+r+12*s,y);
+  ctx.moveTo(x,y-r-12*s);ctx.lineTo(x,y-r+6*s);ctx.moveTo(x,y+r-6*s);ctx.lineTo(x,y+r+12*s);ctx.stroke();
+ }
+}
+</script>
+</body>
+</html>
